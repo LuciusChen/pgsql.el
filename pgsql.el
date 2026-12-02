@@ -332,17 +332,6 @@ A pending asynchronous request then consumes every complete message."
         (delete-region (point-min) position))
       (setf (pgsql--connection-read-position connection) 1))))
 
-(defun pgsql--take-bytes (connection count)
-  "Consume and return COUNT buffered bytes from CONNECTION."
-  (when (>= (pgsql--available-bytes connection) count)
-    (let* ((start (pgsql--connection-read-position connection))
-           (end (+ start count))
-           (bytes (with-current-buffer (pgsql--connection-input-buffer connection)
-                    (buffer-substring-no-properties start end))))
-      (setf (pgsql--connection-read-position connection) end)
-      (pgsql--compact-input connection)
-      bytes)))
-
 (defun pgsql--take-message (connection)
   "Consume one complete backend message from CONNECTION, or return nil."
   (with-current-buffer (pgsql--connection-input-buffer connection)
@@ -384,13 +373,6 @@ A pending asynchronous request then consumes every complete message."
     (when (and remaining (zerop remaining))
       (signal 'pgsql-timeout (list "PostgreSQL response timed out")))
     (accept-process-output process remaining)))
-
-(defun pgsql--read-bytes (connection count deadline)
-  "Read COUNT bytes from CONNECTION before optional absolute DEADLINE."
-  (let (bytes)
-    (while (not (setq bytes (pgsql--take-bytes connection count)))
-      (pgsql--wait-for-input connection deadline))
-    bytes))
 
 (defun pgsql--read-message (connection deadline)
   "Read a CONNECTION message before optional absolute DEADLINE."
@@ -512,40 +494,45 @@ LABEL identifies the operation in connection errors."
               (list "PostgreSQL TLS requires GnuTLS support in Emacs")))
     (pgsql--send connection
                  (concat (pgsql--uint32 8) (pgsql--uint32 80877103)))
-    (pcase (aref (pgsql--read-bytes
-                  connection 1
-                  (pgsql--connection-connect-deadline connection))
-                 0)
-      (?S
-       (unless (zerop (pgsql--available-bytes connection))
-         (signal 'pgsql-protocol-error
-                 (list "PostgreSQL sent plaintext after the TLS response")))
-       (condition-case err
-           (let ((remaining
-                  (pgsql--remaining-time
-                   (pgsql--connection-connect-deadline connection))))
-             (when (and remaining (zerop remaining))
-               (signal 'pgsql-timeout
-                       (list "PostgreSQL TLS negotiation timed out")))
-             (if remaining
-                 (with-timeout
-                     (remaining
-                      (signal 'pgsql-timeout
-                              (list "PostgreSQL TLS negotiation timed out")))
-                   (apply #'gnutls-negotiate
-                          (pgsql--tls-options connection)))
-               (apply #'gnutls-negotiate (pgsql--tls-options connection))))
-         (gnutls-error
-          (signal 'pgsql-connection-error
-                  (list (format "PostgreSQL TLS negotiation failed: %s"
-                                (error-message-string err)))))))
-      (?N
-       (unless (eq (pgsql--connection-sslmode connection) 'prefer)
-         (signal 'pgsql-connection-error
-                 (list "PostgreSQL server refused TLS"))))
-      (response
-       (signal 'pgsql-protocol-error
-               (list (format "Invalid PostgreSQL SSL response: %S" response)))))))
+    (let ((deadline (pgsql--connection-connect-deadline connection)))
+      (while (zerop (pgsql--available-bytes connection))
+        (pgsql--wait-for-input connection deadline))
+      (let* ((start (pgsql--connection-read-position connection))
+             (response (with-current-buffer
+                           (pgsql--connection-input-buffer connection)
+                         (char-after start))))
+        (setf (pgsql--connection-read-position connection) (1+ start))
+        (pgsql--compact-input connection)
+        (pcase response
+          (?S
+           (unless (zerop (pgsql--available-bytes connection))
+             (signal 'pgsql-protocol-error
+                     (list "PostgreSQL sent plaintext after the TLS response")))
+           (condition-case err
+               (let ((remaining (pgsql--remaining-time deadline)))
+                 (when (and remaining (zerop remaining))
+                   (signal 'pgsql-timeout
+                           (list "PostgreSQL TLS negotiation timed out")))
+                 (if remaining
+                     (with-timeout
+                         (remaining
+                          (signal 'pgsql-timeout
+                                  (list "PostgreSQL TLS negotiation timed out")))
+                       (apply #'gnutls-negotiate
+                              (pgsql--tls-options connection)))
+                   (apply #'gnutls-negotiate (pgsql--tls-options connection))))
+             (gnutls-error
+              (signal 'pgsql-connection-error
+                      (list (format "PostgreSQL TLS negotiation failed: %s"
+                                    (error-message-string err)))))))
+          (?N
+           (unless (eq (pgsql--connection-sslmode connection) 'prefer)
+             (signal 'pgsql-connection-error
+                     (list "PostgreSQL server refused TLS"))))
+          (_
+           (signal 'pgsql-protocol-error
+                   (list (format "Invalid PostgreSQL SSL response: %S"
+                                 response)))))))))
 
 (defun pgsql--startup-message (user database application-name)
   "Build a StartupMessage for USER, DATABASE, and APPLICATION-NAME."
@@ -615,13 +602,17 @@ ERROR-VALUE is the value bound by `condition-case'."
               (list "Invalid PostgreSQL ParameterStatus message")))
     (puthash name value (pgsql--connection-parameters connection))))
 
-(defun pgsql--handle-side-message (connection type payload)
+(defun pgsql--handle-side-message (connection type payload &optional response)
   "Handle an asynchronous TYPE and PAYLOAD for CONNECTION.
+When RESPONSE is non-nil, record notices on it too.
 Return non-nil when the message was handled."
   (pcase type
     (?N
-     (run-hook-with-args 'pgsql-notice-functions
-                         connection (pgsql--error-fields payload))
+     (let ((fields (pgsql--error-fields payload)))
+       (when response
+         (push fields (pgsql--response-notices response)))
+       (run-hook-with-args 'pgsql-notice-functions connection
+                           (if response (copy-sequence fields) fields)))
      t)
     (?S
      (pgsql--parse-parameter-status connection payload)
@@ -913,9 +904,6 @@ Optional DEADLINE bounds SCRAM proof computation."
         (unless authenticated
           (signal 'pgsql-authentication-error
                   (list "PostgreSQL became ready before authentication completed")))
-        (when (and scram-state (not (plist-get scram-state :verified)))
-          (signal 'pgsql-authentication-error
-                  (list "PostgreSQL did not verify its SCRAM identity")))
         (setf (pgsql--connection-transaction-status connection)
               (pgsql--ready-status payload)
               (pgsql--connection-busy-p connection) nil)
@@ -1383,10 +1371,7 @@ ReadyForQuery ends RESPONSE, and nil before then."
            (signal 'pgsql-protocol-error
                    (list "Invalid PostgreSQL completion message"))))
         (_
-         (when (eq type ?N)
-           (push (pgsql--error-fields payload)
-                 (pgsql--response-notices response)))
-         (unless (pgsql--handle-side-message connection type payload)
+         (unless (pgsql--handle-side-message connection type payload response)
            (signal 'pgsql-protocol-error
                    (list (format "Unexpected PostgreSQL query message: %c"
                                  type))))))
@@ -1430,18 +1415,30 @@ Return non-nil only when the connection is synchronized again."
       (error nil))
     synchronized))
 
-(defun pgsql--request (connection bytes)
-  "Send request BYTES on CONNECTION and return its synchronized result."
+(defun pgsql--begin-request (connection &optional pending)
+  "Verify CONNECTION is ready, mark it busy, and install optional PENDING."
   (unless (pgsql-live-p connection)
     (signal 'pgsql-connection-error (list "PostgreSQL connection is not live")))
   (when (pgsql--connection-busy-p connection)
     (signal 'pgsql-connection-error (list "PostgreSQL connection is busy")))
-  (setf (pgsql--connection-busy-p connection) t)
-  (let ((response (pgsql--make-response)) sent synchronized outcome)
+  (setf (pgsql--connection-busy-p connection) t
+        (pgsql--connection-pending connection) pending))
+
+(defun pgsql--request-error (err)
+  "Return ERR as a `pgsql-error' condition for a failed request."
+  (if (memq 'pgsql-error (get (car err) 'error-conditions))
+      err
+    (list 'pgsql-connection-error
+          (format "PostgreSQL request failed: %s"
+                  (error-message-string err)))))
+
+(defun pgsql--request (connection bytes)
+  "Send request BYTES on CONNECTION and return its synchronized result."
+  (pgsql--begin-request connection)
+  (let ((response (pgsql--make-response)) synchronized outcome)
     (unwind-protect
         (condition-case err
             (progn
-              (setq sent t)
               (pgsql--send connection bytes)
               (setq outcome (pgsql--collect-result connection response)
                     synchronized t)
@@ -1451,16 +1448,12 @@ Return non-nil only when the connection is synchronized again."
           ;; The statement may still be running: cancel it and drain its
           ;; response, so it cannot commit after the caller gave up.
           ((quit pgsql-timeout)
-           (when (or (not sent)
-                     (pgsql--cancel-and-drain connection response))
+           (when (pgsql--cancel-and-drain connection response)
              (setq synchronized t))
            (signal (car err) (cdr err)))
-          (pgsql-error
-           (signal (car err) (cdr err)))
           (error
-           (signal 'pgsql-connection-error
-                   (list (format "PostgreSQL request failed: %s"
-                                 (error-message-string err))))))
+           (let ((condition (pgsql--request-error err)))
+             (signal (car condition) (cdr condition)))))
       (if synchronized
           (setf (pgsql--connection-busy-p connection) nil)
         (pgsql--mark-broken connection)))))
@@ -1469,14 +1462,10 @@ Return non-nil only when the connection is synchronized again."
   "Send request BYTES on CONNECTION and return without waiting.
 CALLBACK is called as in `pgsql-exec-async'.  STREAM-FUNCTION receives
 batches of the requested STREAM-KIND, either `copy' or `rows'."
-  (unless (pgsql-live-p connection)
-    (signal 'pgsql-connection-error (list "PostgreSQL connection is not live")))
-  (when (pgsql--connection-busy-p connection)
-    (signal 'pgsql-connection-error (list "PostgreSQL connection is busy")))
-  (setf (pgsql--connection-busy-p connection) t
-        (pgsql--connection-pending connection)
-        (pgsql--make-response :callback callback :stream-kind stream-kind
-                              :stream-function stream-function))
+  (pgsql--begin-request
+   connection
+   (pgsql--make-response :callback callback :stream-kind stream-kind
+                         :stream-function stream-function))
   (let (sent)
     (unwind-protect
         (condition-case err
@@ -1484,9 +1473,8 @@ batches of the requested STREAM-KIND, either `copy' or `rows'."
               (pgsql--send connection bytes)
               (setq sent t))
           (error
-           (signal 'pgsql-connection-error
-                   (list (format "PostgreSQL request failed: %s"
-                                 (error-message-string err))))))
+           (let ((condition (pgsql--request-error err)))
+             (signal (car condition) (cdr condition)))))
       ;; A request cut short, even by a quit, may be partly sent.
       (unless sent
         (setf (pgsql--connection-pending connection) nil)
@@ -1504,14 +1492,8 @@ batches of the requested STREAM-KIND, either `copy' or `rows'."
             (setq outcome (pgsql--response-step connection response message)))
           (when outcome
             (pgsql--finish-async connection outcome nil)))
-      (pgsql-error
-       (pgsql--finish-async connection nil err))
       (error
-       (pgsql--finish-async
-        connection nil
-        (list 'pgsql-connection-error
-              (format "PostgreSQL request failed: %s"
-                      (error-message-string err))))))))
+       (pgsql--finish-async connection nil (pgsql--request-error err))))))
 
 (defun pgsql--finish-async (connection outcome error)
   "Finish CONNECTION's pending request, if any, from OUTCOME or ERROR.
@@ -1874,7 +1856,7 @@ with its columns and command tag but no accumulated rows, or an error."
                 (pgsql--uint32 80877102)
                 (pgsql--uint32 (pgsql--connection-backend-pid connection))
                 (pgsql--uint32 (pgsql--connection-secret-key connection)))))
-          (when (and process (process-live-p process))
+          (when process
             (delete-process process))))
     (pgsql-error
      (signal (car err) (cdr err)))

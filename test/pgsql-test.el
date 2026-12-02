@@ -54,6 +54,35 @@
        (when (buffer-live-p input)
          (kill-buffer input)))))
 
+(defmacro pgsql-test--with-live-connection (spec &rest body)
+  "Evaluate BODY with a live stubbed connection described by SPEC.
+SPEC is `(CONNECTION [WRITES])'.  When WRITES is provided, sent byte
+strings are pushed onto WRITES; otherwise writes are ignored."
+  (declare (indent 1) (debug ((symbolp &optional symbolp) body)))
+  (let ((connection (car spec))
+        (writes (cadr spec)))
+    `(pgsql-test--with-connection ,connection
+       (let (,@(when writes (list writes)))
+         (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
+                   ((symbol-function 'process-send-string)
+                    ,(if writes
+                         `(lambda (_process bytes) (push bytes ,writes))
+                       '#'ignore))
+                   ((symbol-function 'delete-process) #'ignore))
+           ,@body)))))
+
+(defun pgsql-test--run-startup (messages)
+  "Run `pgsql--startup' against a canned list of server MESSAGES."
+  (pgsql-test--with-connection connection
+    (setf (pgsql--connection-user connection) "user"
+          (pgsql--connection-database connection) "db"
+          (pgsql--connection-application-name connection) "test")
+    (let ((queue (copy-sequence messages)))
+      (cl-letf (((symbol-function 'pgsql--send) #'ignore)
+                ((symbol-function 'pgsql--read-message)
+                 (lambda (&rest _) (pop queue))))
+        (eq (pgsql--startup connection "password") connection)))))
+
 (defun pgsql-test--run-due-timers ()
   "Run timers that are already due, such as asynchronous callbacks."
   (accept-process-output nil 0.01))
@@ -216,7 +245,7 @@ inlining compiler macro that would leak the struct's internal shape."
 
 (ert-deftest pgsql-test-notification-response-keeps-session-synchronized ()
   "NotificationResponse should deliver exact fields without ending a request."
-  (pgsql-test--with-connection connection
+  (pgsql-test--with-live-connection (connection)
     (let* ((notification-payload
             (concat (pgsql-test--uint32 4242)
                     (pgsql-test--bytes "jobs\0ready:你好\0")))
@@ -235,21 +264,19 @@ inlining compiler macro that would leak the struct's internal shape."
             (list (lambda (actual-connection value)
                     (push (list actual-connection value) notifications)))))
       (pgsql--receive connection transcript)
-      (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                ((symbol-function 'process-send-string) #'ignore))
-        (pgsql-exec connection "LISTEN jobs")
-        (should (equal notifications
-                       (list (list connection
-                                   '(:pid 4242 :channel "jobs"
-                                     :payload "ready:你好")))))
-        (pgsql-exec connection "SELECT 1")
-        (should
-         (equal (nreverse notifications)
-                (list (list connection
-                            '(:pid 4242 :channel "jobs"
-                              :payload "ready:你好"))
-                      (list connection
-                            '(:pid 4343 :channel "alerts" :payload ""))))))
+      (pgsql-exec connection "LISTEN jobs")
+      (should (equal notifications
+                     (list (list connection
+                                 '(:pid 4242 :channel "jobs"
+                                   :payload "ready:你好")))))
+      (pgsql-exec connection "SELECT 1")
+      (should
+       (equal (nreverse notifications)
+              (list (list connection
+                          '(:pid 4242 :channel "jobs"
+                            :payload "ready:你好"))
+                    (list connection
+                          '(:pid 4343 :channel "alerts" :payload "")))))
       (dolist (payload (list (unibyte-string 0 0 0)
                              (concat notification-payload
                                      (unibyte-string 0))))
@@ -421,49 +448,28 @@ string encodes it with the preferred coding system instead."
 
 (ert-deftest pgsql-test-protocol-negotiation-uses-minor-version-fields ()
   "NegotiateProtocolVersion should parse Int32 minor and option fields."
-  (pgsql-test--with-connection connection
-    (setf (pgsql--connection-user connection) "user"
-          (pgsql--connection-database connection) "db"
-          (pgsql--connection-application-name connection) "test")
-    (let ((messages
-           (list (cons ?R (pgsql-test--uint32 0))
-                 (cons ?v (concat (pgsql-test--uint32 0)
-                                  (pgsql-test--uint32 0)))
-                 (cons ?Z (unibyte-string ?I)))))
-      (cl-letf (((symbol-function 'pgsql--send) #'ignore)
-                ((symbol-function 'pgsql--read-message)
-                 (lambda (&rest _) (pop messages))))
-        (should (eq (pgsql--startup connection "password") connection)))))
-  (pgsql-test--with-connection connection
-    (setf (pgsql--connection-user connection) "user"
-          (pgsql--connection-database connection) "db"
-          (pgsql--connection-application-name connection) "test")
-    (let ((messages
-           (list (cons ?R (pgsql-test--uint32 0))
-                 (cons ?v (concat (pgsql-test--uint32 1)
-                                  (pgsql-test--uint32 0))))))
-      (cl-letf (((symbol-function 'pgsql--send) #'ignore)
-                ((symbol-function 'pgsql--read-message)
-                 (lambda (&rest _) (pop messages))))
-        (should-error (pgsql--startup connection "password")
-                      :type 'pgsql-protocol-error)))))
+  (should
+   (pgsql-test--run-startup
+    (list (cons ?R (pgsql-test--uint32 0))
+          (cons ?v (concat (pgsql-test--uint32 0)
+                           (pgsql-test--uint32 0)))
+          (cons ?Z (unibyte-string ?I)))))
+  (should-error
+   (pgsql-test--run-startup
+    (list (cons ?R (pgsql-test--uint32 0))
+          (cons ?v (concat (pgsql-test--uint32 1)
+                           (pgsql-test--uint32 0)))))
+   :type 'pgsql-protocol-error))
 
 (ert-deftest pgsql-test-authentication-cannot-restart-after-success ()
   "AuthenticationOk must be the final authentication request."
-  (pgsql-test--with-connection connection
-    (setf (pgsql--connection-user connection) "user"
-          (pgsql--connection-database connection) "db"
-          (pgsql--connection-application-name connection) "test")
-    (let ((messages
-           (list (cons ?R (pgsql-test--uint32 0))
-                 (cons ?R
-                       (concat (pgsql-test--uint32 10)
-                               (pgsql-test--bytes "SCRAM-SHA-256\0\0"))))))
-      (cl-letf (((symbol-function 'pgsql--send) #'ignore)
-                ((symbol-function 'pgsql--read-message)
-                 (lambda (&rest _) (pop messages))))
-        (should-error (pgsql--startup connection "password")
-                      :type 'pgsql-protocol-error)))))
+  (should-error
+   (pgsql-test--run-startup
+    (list (cons ?R (pgsql-test--uint32 0))
+          (cons ?R
+                (concat (pgsql-test--uint32 10)
+                        (pgsql-test--bytes "SCRAM-SHA-256\0\0")))))
+   :type 'pgsql-protocol-error))
 
 (ert-deftest pgsql-test-tls-negotiation-handles-server-responses ()
   "TLS negotiation should react correctly to each PostgreSQL SSL response."
@@ -481,9 +487,8 @@ string encodes it with the preferred coding system instead."
     (ert-info (label)
       (pgsql-test--with-connection connection
         (setf (pgsql--connection-sslmode connection) sslmode)
-        ;; Feed the response through the real receive buffer instead of
-        ;; stubbing `pgsql--read-bytes', so the actual read path (and its
-        ;; buffered-plaintext check) runs.
+        ;; Feed the response through the real receive buffer so the actual
+        ;; read path (and its buffered-plaintext check) runs.
         (pgsql--receive connection response)
         (let (writes negotiated)
           (cl-letf (((symbol-function 'gnutls-available-p) (lambda () t))
@@ -521,7 +526,7 @@ string encodes it with the preferred coding system instead."
 
 (ert-deftest pgsql-test-extended-request-is-one-exact-write ()
   "Extended execution should batch Parse through Sync in one transport write."
-  (pgsql-test--with-connection connection
+  (pgsql-test--with-live-connection (connection writes)
     (let* ((sql "SELECT $1::bool, $2::text, $3::text")
            (false (pgsql-test--bytes "false"))
            (utf8 (encode-coding-string "你好" 'utf-8 t))
@@ -545,12 +550,8 @@ string encodes it with the preferred coding system instead."
                     (pgsql-test--message ?D (unibyte-string ?P 0))
                     (pgsql-test--message ?E (unibyte-string 0 0 0 0 0))
                     (pgsql-test--message ?S "")))
-           (result (pgsql--make-result))
-           writes)
-      (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                ((symbol-function 'process-send-string)
-                 (lambda (_process bytes) (push bytes writes)))
-                ((symbol-function 'pgsql--collect-result)
+           (result (pgsql--make-result)))
+      (cl-letf (((symbol-function 'pgsql--collect-result)
                  (lambda (_connection _response) (cons result nil))))
         (should
          (eq (pgsql-exec-params
@@ -565,7 +566,7 @@ string encodes it with the preferred coding system instead."
 
 (ert-deftest pgsql-test-extended-request-frames-multibyte-ascii-as-bytes ()
   "Multibyte ASCII SQL and parameters should keep exact message lengths."
-  (pgsql-test--with-connection connection
+  (pgsql-test--with-live-connection (connection writes)
     (let* ((long-text (make-string 200 ?a))
            (parse-payload
             (concat (unibyte-string 0)
@@ -584,12 +585,8 @@ string encodes it with the preferred coding system instead."
                     (pgsql-test--message ?B bind-payload)
                     (pgsql-test--message ?D (unibyte-string ?P 0))
                     (pgsql-test--message ?E (unibyte-string 0 0 0 0 0))
-                    (pgsql-test--message ?S "")))
-           writes)
-      (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                ((symbol-function 'process-send-string)
-                 (lambda (_process bytes) (push bytes writes)))
-                ((symbol-function 'pgsql--collect-result)
+                    (pgsql-test--message ?S ""))))
+      (cl-letf (((symbol-function 'pgsql--collect-result)
                  (lambda (_connection _response) (cons (pgsql--make-result) nil))))
         (pgsql-exec-params
          connection (string-to-multibyte "SELECT $1, $2")
@@ -599,7 +596,7 @@ string encodes it with the preferred coding system instead."
 
 (ert-deftest pgsql-test-error-drains-to-ready-before-reuse ()
   "A server error should signal only after synchronization and permit reuse."
-  (pgsql-test--with-connection connection
+  (pgsql-test--with-live-connection (connection writes)
     (let* ((error-payload
             (pgsql-test--bytes
              "SERROR\0VERROR\0C42601\0Msyntax error\0\0"))
@@ -612,31 +609,28 @@ string encodes it with the preferred coding system instead."
                     (pgsql-test--message ?C
                                          (pgsql-test--bytes "SELECT 1\0"))
                     (pgsql-test--message ?Z (unibyte-string ?I))))
-           writes caught)
+           caught)
       (pgsql--receive connection transcript)
-      (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                ((symbol-function 'process-send-string)
-                 (lambda (_process bytes) (push bytes writes))))
-        (condition-case error-value
-            (pgsql-exec connection "broken SQL")
-          (pgsql-server-error (setq caught error-value)))
-        (should caught)
-        (should (equal (plist-get (pgsql-error-fields caught) :sqlstate)
-                       "42601"))
-        (should (eq (pgsql-transaction-status connection) 'idle))
-        (should-not (pgsql-busy-p connection))
-        (should-not (pgsql--connection-broken-p connection))
-        (should (equal (pgsql-parameter connection "application_name")
-                       "server-side"))
-        (let ((result (pgsql-exec connection "SELECT 1")))
-          (should (equal (pgsql-result-command-tag result) "SELECT 1")))
-        (should (= (length writes) 2))
-        (should-not (pgsql-busy-p connection))
-        (should-not (pgsql--connection-broken-p connection))))))
+      (condition-case error-value
+          (pgsql-exec connection "broken SQL")
+        (pgsql-server-error (setq caught error-value)))
+      (should caught)
+      (should (equal (plist-get (pgsql-error-fields caught) :sqlstate)
+                     "42601"))
+      (should (eq (pgsql-transaction-status connection) 'idle))
+      (should-not (pgsql-busy-p connection))
+      (should-not (pgsql--connection-broken-p connection))
+      (should (equal (pgsql-parameter connection "application_name")
+                     "server-side"))
+      (let ((result (pgsql-exec connection "SELECT 1")))
+        (should (equal (pgsql-result-command-tag result) "SELECT 1")))
+      (should (= (length writes) 2))
+      (should-not (pgsql-busy-p connection))
+      (should-not (pgsql--connection-broken-p connection)))))
 
 (ert-deftest pgsql-test-async-request-finishes-once-at-ready-for-query ()
   "An asynchronous request should finish once, after its ReadyForQuery."
-  (pgsql-test--with-connection connection
+  (pgsql-test--with-live-connection (connection writes)
     (let* ((columns (concat (pgsql-test--uint16 1)
                             (pgsql-test--bytes "answer\0")
                             (pgsql-test--uint32 0)
@@ -653,36 +647,33 @@ string encodes it with the preferred coding system instead."
                                 (pgsql-test--bytes "42")))
                     (pgsql-test--message ?C (pgsql-test--bytes "SELECT 1\0"))
                     (pgsql-test--message ?Z (unibyte-string ?T))))
-           writes calls)
-      (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                ((symbol-function 'process-send-string)
-                 (lambda (_process bytes) (push bytes writes))))
-        (should-not
-         (pgsql-exec-async connection "SELECT 42"
-                           (lambda (result error)
-                             (push (list result error) calls))))
-        (should (equal writes
-                       (list (pgsql-test--message
-                              ?Q (pgsql-test--bytes "SELECT 42\0")))))
-        (dotimes (index (length transcript))
-          (should (pgsql-busy-p connection))
-          (pgsql--receive connection (substring transcript index (1+ index))))
-        (should-not (pgsql-busy-p connection))
-        (should-not calls)
-        (pgsql-test--run-due-timers)
-        (pgsql-test--run-due-timers)
-        (should (= (length calls) 1))
-        (pcase-let ((`(,result ,error) (car calls)))
-          (should-not error)
-          (should (equal (pgsql-result-rows result) '((42))))
-          (should (equal (pgsql-result-command-tag result) "SELECT 1")))
-        (should (eq (pgsql-transaction-status connection) 'in-transaction))))))
+           calls)
+      (should-not
+       (pgsql-exec-async connection "SELECT 42"
+                         (lambda (result error)
+                           (push (list result error) calls))))
+      (should (equal writes
+                     (list (pgsql-test--message
+                            ?Q (pgsql-test--bytes "SELECT 42\0")))))
+      (dotimes (index (length transcript))
+        (should (pgsql-busy-p connection))
+        (pgsql--receive connection (substring transcript index (1+ index))))
+      (should-not (pgsql-busy-p connection))
+      (should-not calls)
+      (pgsql-test--run-due-timers)
+      (pgsql-test--run-due-timers)
+      (should (= (length calls) 1))
+      (pcase-let ((`(,result ,error) (car calls)))
+        (should-not error)
+        (should (equal (pgsql-result-rows result) '((42))))
+        (should (equal (pgsql-result-command-tag result) "SELECT 1")))
+      (should (eq (pgsql-transaction-status connection) 'in-transaction)))))
 
 (ert-deftest pgsql-test-result-carries-the-notices-of-its-request ()
   "A result should carry the notices sent during its request, oldest first.
 They still reach `pgsql-notice-functions', and none carry over to the next
 request."
-  (pgsql-test--with-connection connection
+  (pgsql-test--with-live-connection (connection)
     (let* (hooked calls
            (notice
             (lambda (message)
@@ -693,28 +684,27 @@ request."
                          (pgsql-test--message ?Z (unibyte-string ?I))))
            (pgsql-notice-functions
             (list (lambda (_connection fields)
-                    (push (plist-get fields :message) hooked)))))
-      (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                ((symbol-function 'process-send-string) #'ignore))
-        (pgsql-exec-async connection "DO $$ BEGIN END $$"
-                          (lambda (result error)
-                            (push (list result error) calls)))
-        (pgsql--receive connection (concat (funcall notice "first")
-                                           (funcall notice "second")
-                                           done done))
-        (pgsql-test--run-due-timers)
-        (let ((notices (pgsql-result-notices (caar calls))))
-          (should (equal (mapcar (lambda (fields) (plist-get fields :message))
-                                 notices)
-                         '("first" "second")))
-          (should (equal (plist-get (car notices) :sqlstate) "00000")))
-        (should (equal hooked '("second" "first")))
-        (should-not (pgsql-result-notices
-                     (pgsql-exec connection "DO $$ BEGIN END $$")))))))
+                    (push (plist-get fields :message) hooked)
+                    (plist-put fields :message "hook-mutated")))))
+      (pgsql-exec-async connection "DO $$ BEGIN END $$"
+                        (lambda (result error)
+                          (push (list result error) calls)))
+      (pgsql--receive connection (concat (funcall notice "first")
+                                         (funcall notice "second")
+                                         done done))
+      (pgsql-test--run-due-timers)
+      (let ((notices (pgsql-result-notices (caar calls))))
+        (should (equal (mapcar (lambda (fields) (plist-get fields :message))
+                               notices)
+                       '("first" "second")))
+        (should (equal (plist-get (car notices) :sqlstate) "00000")))
+      (should (equal hooked '("second" "first")))
+      (should-not (pgsql-result-notices
+                   (pgsql-exec connection "DO $$ BEGIN END $$"))))))
 
 (ert-deftest pgsql-test-async-server-error-keeps-connection-reusable ()
   "A server error should reach the callback once the response is synchronized."
-  (pgsql-test--with-connection connection
+  (pgsql-test--with-live-connection (connection)
     (let ((transcript
            (concat (pgsql-test--message
                     ?E (pgsql-test--bytes
@@ -724,25 +714,23 @@ request."
                    (pgsql-test--message ?C (pgsql-test--bytes "SELECT 1\0"))
                    (pgsql-test--message ?Z (unibyte-string ?I))))
           calls)
-      (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                ((symbol-function 'process-send-string) #'ignore))
-        (pgsql-exec-async connection "SELECT pg_sleep(5)"
-                          (lambda (result error)
-                            (push (list result error) calls)))
-        (pgsql--receive connection transcript)
-        (pgsql-test--run-due-timers)
-        (should (= (length calls) 1))
-        (pcase-let ((`(,result ,error) (car calls)))
-          (should-not result)
-          (should (eq (car error) 'pgsql-server-error))
-          (should (equal (plist-get (pgsql-error-fields error) :sqlstate)
-                         "57014")))
-        (should-not (pgsql-busy-p connection))
-        (should-not (pgsql--connection-broken-p connection))
-        ;; The request stopped at its own ReadyForQuery.
-        (should (equal (pgsql-result-command-tag
-                        (pgsql-exec connection "SELECT 1"))
-                       "SELECT 1"))))))
+      (pgsql-exec-async connection "SELECT pg_sleep(5)"
+                        (lambda (result error)
+                          (push (list result error) calls)))
+      (pgsql--receive connection transcript)
+      (pgsql-test--run-due-timers)
+      (should (= (length calls) 1))
+      (pcase-let ((`(,result ,error) (car calls)))
+        (should-not result)
+        (should (eq (car error) 'pgsql-server-error))
+        (should (equal (plist-get (pgsql-error-fields error) :sqlstate)
+                       "57014")))
+      (should-not (pgsql-busy-p connection))
+      (should-not (pgsql--connection-broken-p connection))
+      ;; The request stopped at its own ReadyForQuery.
+      (should (equal (pgsql-result-command-tag
+                      (pgsql-exec connection "SELECT 1"))
+                     "SELECT 1")))))
 
 (defun pgsql-test--copy-out-response (columns)
   "Return a text-format CopyOutResponse for COLUMNS columns."
@@ -756,7 +744,7 @@ FUNCTION runs from timers, never inside the process filter, and rows still
 queued when the COPY completes reach it before CALLBACK, whichever timer
 runs first.  Rows are independent of process-filter chunks, a notice
 between them is handled, and the connection is reusable after the COPY."
-  (pgsql-test--with-connection connection
+  (pgsql-test--with-live-connection (connection writes)
     (let* ((first (concat (pgsql-test--copy-out-response 2)
                           (pgsql-test--message ?d (pgsql-test--bytes "1\tone\n"))))
            (rest
@@ -769,11 +757,8 @@ between them is handled, and the connection is reusable after the COPY."
                     (pgsql-test--message ?Z (unibyte-string ?I))
                     (pgsql-test--message ?C (pgsql-test--bytes "SELECT 1\0"))
                     (pgsql-test--message ?Z (unibyte-string ?I))))
-           writes events scheduled)
-      (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                ((symbol-function 'process-send-string)
-                 (lambda (_process bytes) (push bytes writes)))
-                ((symbol-function 'run-at-time)
+           events scheduled)
+      (cl-letf (((symbol-function 'run-at-time)
                  (lambda (_time _repeat function &rest arguments)
                    (push (cons function arguments) scheduled))))
         (should-not
@@ -811,11 +796,9 @@ between them is handled, and the connection is reusable after the COPY."
   "A failing FUNCTION should get no further rows and cancel the COPY.
 CALLBACK receives FUNCTION's condition once the response is synchronized,
 and the connection stays reusable."
-  (pgsql-test--with-connection connection
+  (pgsql-test--with-live-connection (connection)
     (let (batches calls cancels)
-      (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                ((symbol-function 'process-send-string) #'ignore)
-                ((symbol-function 'pgsql-cancel)
+      (cl-letf (((symbol-function 'pgsql-cancel)
                  (lambda (connection) (push connection cancels) t)))
         (pgsql-copy-out-async connection "COPY t TO STDOUT"
                               (lambda (rows)
@@ -853,7 +836,7 @@ once it returns, and CALLBACK runs after its last call.  If it signals
 instead, it gets none of them."
   (dolist (fail '(nil t))
     (ert-info ((if fail "FUNCTION signals" "FUNCTION returns"))
-      (pgsql-test--with-connection connection
+      (pgsql-test--with-live-connection (connection)
         (let ((rest (concat (pgsql-test--message ?d (pgsql-test--bytes "2\n"))
                             (pgsql-test--message ?d (pgsql-test--bytes "3\n"))
                             (pgsql-test--message ?c "")
@@ -861,43 +844,41 @@ instead, it gets none of them."
                             (pgsql-test--message ?Z (unibyte-string ?I))))
               (depth 0)
               events)
-          (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                    ((symbol-function 'process-send-string) #'ignore))
-            (pgsql-copy-out-async
-             connection "COPY t TO STDOUT"
-             (lambda (rows)
-               (push (list 'rows depth rows) events)
-               (setq depth (1+ depth))
-               (unwind-protect
-                   (when (equal rows (list (pgsql-test--bytes "1\n")))
-                     ;; The rest of the COPY arrives while FUNCTION waits.
-                     (pgsql--receive connection rest)
-                     (pgsql-test--run-due-timers)
-                     (when fail
-                       (error "Disk full")))
-                 (setq depth (1- depth))))
-             (lambda (result error)
-               (push (list 'done depth
-                           (and result (pgsql-result-command-tag result))
-                           error)
-                     events)))
-            (pgsql--receive connection
-                            (concat (pgsql-test--copy-out-response 1)
-                                    (pgsql-test--message
-                                     ?d (pgsql-test--bytes "1\n"))))
-            (pgsql-test--run-due-timers)
-            (pgsql-test--run-due-timers)
-            (should
-             (equal (reverse events)
-                    `((rows 0 (,(pgsql-test--bytes "1\n")))
-                      ,@(unless fail
-                          `((rows 0 (,(pgsql-test--bytes "2\n")
-                                     ,(pgsql-test--bytes "3\n")))))
-                      ,(if fail
-                           '(done 0 nil (error "Disk full"))
-                         '(done 0 "COPY 3" nil)))))
-            (should-not (pgsql-busy-p connection))
-            (should-not (pgsql--connection-broken-p connection))))))))
+          (pgsql-copy-out-async
+           connection "COPY t TO STDOUT"
+           (lambda (rows)
+             (push (list 'rows depth rows) events)
+             (setq depth (1+ depth))
+             (unwind-protect
+                 (when (equal rows (list (pgsql-test--bytes "1\n")))
+                   ;; The rest of the COPY arrives while FUNCTION waits.
+                   (pgsql--receive connection rest)
+                   (pgsql-test--run-due-timers)
+                   (when fail
+                     (error "Disk full")))
+               (setq depth (1- depth))))
+           (lambda (result error)
+             (push (list 'done depth
+                         (and result (pgsql-result-command-tag result))
+                         error)
+                   events)))
+          (pgsql--receive connection
+                          (concat (pgsql-test--copy-out-response 1)
+                                  (pgsql-test--message
+                                   ?d (pgsql-test--bytes "1\n"))))
+          (pgsql-test--run-due-timers)
+          (pgsql-test--run-due-timers)
+          (should
+           (equal (reverse events)
+                  `((rows 0 (,(pgsql-test--bytes "1\n")))
+                    ,@(unless fail
+                        `((rows 0 (,(pgsql-test--bytes "2\n")
+                                   ,(pgsql-test--bytes "3\n")))))
+                    ,(if fail
+                         '(done 0 nil (error "Disk full"))
+                       '(done 0 "COPY 3" nil)))))
+          (should-not (pgsql-busy-p connection))
+          (should-not (pgsql--connection-broken-p connection)))))))
 
 (ert-deftest pgsql-test-copy-out-rejects-malformed-copy-messages ()
   "A malformed CopyOutResponse or CopyDone should close the connection."
@@ -911,37 +892,30 @@ instead, it gets none of them."
               (concat (pgsql-test--copy-out-response 0)
                       (pgsql-test--message ?c (unibyte-string 0))))))
     (ert-info (label)
-      (pgsql-test--with-connection connection
+      (pgsql-test--with-live-connection (connection)
         (let (calls)
-          (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                    ((symbol-function 'process-send-string) #'ignore)
-                    ((symbol-function 'delete-process) #'ignore))
-            (pgsql-copy-out-async connection "COPY t TO STDOUT" #'ignore
-                                  (lambda (result error)
-                                    (push (list result error) calls)))
-            (pgsql--receive connection bytes)
-            (pgsql-test--run-due-timers)
-            (should (= (length calls) 1))
-            (should (eq (car (cadr (car calls))) 'pgsql-protocol-error))
-            (should (pgsql--connection-broken-p connection))))))))
+          (pgsql-copy-out-async connection "COPY t TO STDOUT" #'ignore
+                                (lambda (result error)
+                                  (push (list result error) calls)))
+          (pgsql--receive connection bytes)
+          (pgsql-test--run-due-timers)
+          (should (= (length calls) 1))
+          (should (eq (car (cadr (car calls))) 'pgsql-protocol-error))
+          (should (pgsql--connection-broken-p connection)))))))
 
 (ert-deftest pgsql-test-async-request-refuses-overlapping-requests ()
   "A pending asynchronous request should refuse later requests unsent."
-  (pgsql-test--with-connection connection
-    (let ((parameters (list (cons [5 7] "_int4")))
-          writes)
-      (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                ((symbol-function 'process-send-string)
-                 (lambda (_process bytes) (push bytes writes))))
-        (pgsql-exec-params-async connection "SELECT $1" parameters #'ignore)
-        (should (equal writes
-                       (list (pgsql--extended-query "SELECT $1" parameters))))
-        (should-error (pgsql-exec connection "SELECT 1")
-                      :type 'pgsql-connection-error)
-        (should-error (pgsql-exec-async connection "SELECT 1" #'ignore)
-                      :type 'pgsql-connection-error)
-        (should (= (length writes) 1))
-        (should (pgsql-busy-p connection))))))
+  (pgsql-test--with-live-connection (connection writes)
+    (let ((parameters (list (cons [5 7] "_int4"))))
+      (pgsql-exec-params-async connection "SELECT $1" parameters #'ignore)
+      (should (equal writes
+                     (list (pgsql--extended-query "SELECT $1" parameters))))
+      (should-error (pgsql-exec connection "SELECT 1")
+                    :type 'pgsql-connection-error)
+      (should-error (pgsql-exec-async connection "SELECT 1" #'ignore)
+                    :type 'pgsql-connection-error)
+      (should (= (length writes) 1))
+      (should (pgsql-busy-p connection)))))
 
 (ert-deftest pgsql-test-async-request-without-ready-closes-connection-once ()
   "Losing synchronization should finish a pending request once and close it."
@@ -970,44 +944,49 @@ instead, it gets none of them."
                   ?H (concat (unibyte-string 0) (pgsql-test--uint16 0)))))
               'pgsql-protocol-error)))
     (ert-info (label)
-      (pgsql-test--with-connection connection
+      (pgsql-test--with-live-connection (connection)
         (let (calls)
-          (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                    ((symbol-function 'process-send-string) #'ignore)
-                    ((symbol-function 'delete-process) #'ignore))
-            (pgsql-exec-async connection "SELECT 1"
-                              (lambda (result error)
-                                (push (list result error) calls)))
-            (funcall lose connection)
-            (pgsql-disconnect connection)
-            (pgsql-test--run-due-timers)
-            (should (= (length calls) 1))
-            (pcase-let ((`(,result ,error) (car calls)))
-              (should-not result)
-              (should (eq (car error) condition)))
-            (should (pgsql--connection-broken-p connection))
-            (should-not (pgsql-busy-p connection))
-            (should-not
-             (buffer-live-p (pgsql--connection-input-buffer connection)))))))))
+          (pgsql-exec-async connection "SELECT 1"
+                            (lambda (result error)
+                              (push (list result error) calls)))
+          (funcall lose connection)
+          (pgsql-disconnect connection)
+          (pgsql-test--run-due-timers)
+          (should (= (length calls) 1))
+          (pcase-let ((`(,result ,error) (car calls)))
+            (should-not result)
+            (should (eq (car error) condition)))
+          (should (pgsql--connection-broken-p connection))
+          (should-not (pgsql-busy-p connection))
+          (should-not
+           (buffer-live-p (pgsql--connection-input-buffer connection))))))))
 
 (ert-deftest pgsql-test-async-request-cut-short-while-sending-closes-connection ()
   "A send that fails or is quit should close the connection without a callback."
-  (pcase-dolist (`(,label ,condition ,signaled)
-                 '(("send error" (file-error "Broken pipe") pgsql-connection-error)
-                   ("quit" (quit) quit)))
+  (pcase-dolist (`(,label ,condition ,signaled ,expected-message)
+                 '(("send error"
+                    (file-error "Broken pipe")
+                    pgsql-connection-error
+                    "PostgreSQL request failed: Broken pipe")
+                   ("connection closed"
+                    (pgsql-connection-error "PostgreSQL connection is closed")
+                    pgsql-connection-error
+                    "PostgreSQL connection is closed")
+                   ("quit" (quit) quit nil)))
     (ert-info (label)
-      (pgsql-test--with-connection connection
+      (pgsql-test--with-live-connection (connection)
         (let (calls caught)
-          (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                    ((symbol-function 'process-send-string)
-                     (lambda (_process _bytes) (signal (car condition) (cdr condition))))
-                    ((symbol-function 'delete-process) #'ignore))
+          (cl-letf (((symbol-function 'process-send-string)
+                     (lambda (_process _bytes)
+                       (signal (car condition) (cdr condition)))))
             (condition-case err
                 (pgsql-exec-async connection "SELECT 1"
                                   (lambda (&rest outcome) (push outcome calls)))
-              ((error quit) (setq caught (car err))))
+              ((error quit) (setq caught err)))
             (pgsql-test--run-due-timers)
-            (should (eq caught signaled))
+            (should (eq (car caught) signaled))
+            (when expected-message
+              (should (equal (cadr caught) expected-message)))
             (should-not calls)
             (should (pgsql--connection-broken-p connection))
             (should-not (pgsql-busy-p connection))))))))
@@ -1024,38 +1003,30 @@ the collector signals a protocol error or performs a nonlocal exit."
                   (cons (lambda (_connection _response) (throw 'outside :escaped))
                         :escaped)))
     (ert-info ((format "expected: %S" expected))
-      (pgsql-test--with-connection connection
-        (let (writes)
-          (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                    ((symbol-function 'process-send-string)
-                     (lambda (_process bytes) (push bytes writes)))
-                    ((symbol-function 'delete-process) #'ignore)
-                    ((symbol-function 'pgsql--collect-result) exit))
-            (should
-             (eq (catch 'outside
-                   (condition-case _err
-                       (pgsql-exec connection "SELECT 1")
-                     (pgsql-protocol-error :protocol-error)))
-                 expected)))
-          (should (equal writes
-                         (list (pgsql-test--message
-                                ?Q (pgsql-test--bytes "SELECT 1\0")))))
-          (should (pgsql--connection-broken-p connection))
-          (should (pgsql--connection-closing-p connection))
-          (should-not (pgsql-busy-p connection))
-          (should-not
-           (buffer-live-p (pgsql--connection-input-buffer connection))))))))
+      (pgsql-test--with-live-connection (connection writes)
+        (cl-letf (((symbol-function 'pgsql--collect-result) exit))
+          (should
+           (eq (catch 'outside
+                 (condition-case _err
+                     (pgsql-exec connection "SELECT 1")
+                   (pgsql-protocol-error :protocol-error)))
+               expected)))
+        (should (equal writes
+                       (list (pgsql-test--message
+                              ?Q (pgsql-test--bytes "SELECT 1\0")))))
+        (should (pgsql--connection-broken-p connection))
+        (should (pgsql--connection-closing-p connection))
+        (should-not (pgsql-busy-p connection))
+        (should-not
+         (buffer-live-p (pgsql--connection-input-buffer connection)))))))
 
 (ert-deftest pgsql-test-ready-without-result-breaks-connection ()
   "ReadyForQuery alone must not manufacture a successful query result."
-  (pgsql-test--with-connection connection
+  (pgsql-test--with-live-connection (connection)
     (pgsql--receive connection
                     (pgsql-test--message ?Z (unibyte-string ?I)))
-    (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-              ((symbol-function 'process-send-string) #'ignore)
-              ((symbol-function 'delete-process) #'ignore))
-      (should-error (pgsql-exec connection "UPDATE demo SET x = 1")
-                    :type 'pgsql-protocol-error))
+    (should-error (pgsql-exec connection "UPDATE demo SET x = 1")
+                  :type 'pgsql-protocol-error)
     (should (pgsql--connection-broken-p connection))))
 
 (ert-deftest pgsql-test-connect-nonlocal-exit-cleans-transport ()
@@ -1114,14 +1085,11 @@ the collector signals a protocol error or performs a nonlocal exit."
   "A quit or timeout after RowDescription should drain the remaining rows."
   (dolist (interruption '((quit) (pgsql-timeout "PostgreSQL response timed out")))
     (ert-info ((format "interruption: %s" (car interruption)))
-      (pgsql-test--with-connection connection
+      (pgsql-test--with-live-connection (connection)
         (setf (pgsql--connection-connect-timeout connection) 0
               (pgsql--connection-read-timeout connection) 300)
         (let ((cancel-count 0) cancel-deadline caught)
-          (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                    ((symbol-function 'process-send-string) #'ignore)
-                    ((symbol-function 'delete-process) #'ignore)
-                    ((symbol-function 'pgsql--cancel-with-deadline)
+          (cl-letf (((symbol-function 'pgsql--cancel-with-deadline)
                      (lambda (_conn deadline)
                        (cl-incf cancel-count)
                        (setq cancel-deadline deadline)))
@@ -1157,13 +1125,10 @@ the collector signals a protocol error or performs a nonlocal exit."
   "A failed bounded recovery after a quit or read timeout should close the session."
   (dolist (interruption '((quit) (pgsql-timeout "PostgreSQL response timed out")))
     (ert-info ((format "interruption: %s" (car interruption)))
-      (pgsql-test--with-connection connection
+      (pgsql-test--with-live-connection (connection)
         (setf (pgsql--connection-connect-timeout connection) 42)
         (let (caught)
-          (cl-letf (((symbol-function 'process-live-p) (lambda (_process) t))
-                    ((symbol-function 'process-send-string) #'ignore)
-                    ((symbol-function 'delete-process) #'ignore)
-                    ((symbol-function 'pgsql--cancel-with-deadline)
+          (cl-letf (((symbol-function 'pgsql--cancel-with-deadline)
                      (lambda (_connection _deadline)
                        (signal 'pgsql-timeout '("cancel timed out"))))
                     ((symbol-function 'pgsql--collect-result)
