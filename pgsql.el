@@ -495,7 +495,6 @@ LABEL identifies the operation in connection errors."
                        (pgsql--process-sentinel connection process event))))
          (deadline (pgsql--connection-connect-deadline connection)))
     (setf (pgsql--connection-process connection) process)
-    (set-process-query-on-exit-flag process nil)
     (pgsql--await-process-open process deadline "PostgreSQL connection")))
 
 (defun pgsql--tls-options (connection)
@@ -1865,7 +1864,6 @@ with its columns and command tag but no accumulated rows, or an error."
                      :coding 'binary
                      :nowait t
                      :noquery t))
-              (set-process-query-on-exit-flag process nil)
               (pgsql--await-process-open
                process deadline
                "PostgreSQL cancellation connection")
