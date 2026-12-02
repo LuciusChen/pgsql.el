@@ -611,7 +611,8 @@ Return non-nil when the message was handled."
      (let ((fields (pgsql--error-fields payload)))
        (when response
          (push fields (pgsql--response-notices response)))
-       (run-hook-with-args 'pgsql-notice-functions connection fields))
+       (run-hook-with-args 'pgsql-notice-functions connection
+                           (if response (copy-sequence fields) fields)))
      t)
     (?S
      (pgsql--parse-parameter-status connection payload)

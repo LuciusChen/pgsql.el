@@ -684,7 +684,8 @@ request."
                          (pgsql-test--message ?Z (unibyte-string ?I))))
            (pgsql-notice-functions
             (list (lambda (_connection fields)
-                    (push (plist-get fields :message) hooked)))))
+                    (push (plist-get fields :message) hooked)
+                    (plist-put fields :message "hook-mutated")))))
       (pgsql-exec-async connection "DO $$ BEGIN END $$"
                         (lambda (result error)
                           (push (list result error) calls)))
