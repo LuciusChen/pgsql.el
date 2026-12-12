@@ -9,7 +9,7 @@ started=0
 
 cleanup() {
   if ((started)); then
-    "$docker_bin" rm -f "$container" >/dev/null 2>&1 || true
+    "$docker_bin" rm -f -v "$container" >/dev/null 2>&1 || true
   fi
   rm -rf "$work"
 }
