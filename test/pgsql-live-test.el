@@ -202,7 +202,7 @@ Skip the current test when required live-test configuration is absent."
   :tags '(:live)
   "Return typed scalar and Unicode values through the simple-query path."
   (pgsql-live-test--with-connection connection
-    (let* ((text "你好，PostgreSQL ✓")
+    (let* ((text "你好，\r\nPostgreSQL ✓")
            (result
             (pgsql-exec
              connection

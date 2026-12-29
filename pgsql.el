@@ -1004,7 +1004,7 @@ Optional DEADLINE bounds SCRAM proof computation."
 
 (defun pgsql--decode-scalar (bytes oid)
   "Decode text-format BYTES for PostgreSQL type OID."
-  (let ((text (decode-coding-string bytes 'utf-8)))
+  (let ((text (decode-coding-string bytes 'utf-8-unix)))
     (pcase oid
       ((or 20 21 23 26) (string-to-number text))
       ((or 700 701)
@@ -1101,7 +1101,7 @@ Optional DEADLINE bounds SCRAM proof computation."
 (defun pgsql--decode-value (bytes oid)
   "Decode text-format BYTES for PostgreSQL OID."
   (if-let* ((element-oid (alist-get oid pgsql--array-element-oids)))
-      (pgsql--parse-array (decode-coding-string bytes 'utf-8) element-oid)
+      (pgsql--parse-array (decode-coding-string bytes 'utf-8-unix) element-oid)
     (pgsql--decode-scalar bytes oid)))
 
 (defun pgsql--array-type-p (type)
